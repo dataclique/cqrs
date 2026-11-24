@@ -361,18 +361,23 @@ impl PostgresEventRepository {
 
     /// Appends serialized events for an explicit stream type in the caller's transaction.
     ///
-    /// The caller retains commit and rollback ownership.
+    /// The caller retains commit and rollback ownership. Database errors keep their
+    /// SQLSTATE and constraint name so the caller can classify write conflicts.
     pub async fn append_serialized_events_in(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         aggregate_type: &str,
         events: &[SerializedEvent],
     ) -> Result<usize, PostgresAggregateError> {
-        self.persist_events(
+        self.persist_events_with(
             self.query_factory.insert_event(),
             transaction,
             aggregate_type,
             events,
+            |source| match source {
+                sqlx::Error::Database(_) => PostgresAggregateError::UnknownError(Box::new(source)),
+                _ => source.into(),
+            },
         )
         .await
     }
@@ -521,10 +526,22 @@ impl PostgresEventRepository {
 
     pub(crate) async fn persist_events(
         &self,
-        inser_event_query: SqlStr,
+        insert_event_query: SqlStr,
         tx: &mut Transaction<'_, Postgres>,
         aggregate_type: &str,
         events: &[SerializedEvent],
+    ) -> Result<usize, PostgresAggregateError> {
+        self.persist_events_with(insert_event_query, tx, aggregate_type, events, Into::into)
+            .await
+    }
+
+    async fn persist_events_with(
+        &self,
+        insert_event_query: SqlStr,
+        tx: &mut Transaction<'_, Postgres>,
+        aggregate_type: &str,
+        events: &[SerializedEvent],
+        map_write_error: impl Fn(sqlx::Error) -> PostgresAggregateError + Send,
     ) -> Result<usize, PostgresAggregateError> {
         let mut current_sequence: usize = 0;
         for event in events {
@@ -534,7 +551,7 @@ impl PostgresEventRepository {
             let event_version = &event.event_version;
             let payload = serde_json::to_value(&event.payload)?;
             let metadata = serde_json::to_value(&event.metadata)?;
-            sqlx::query(inser_event_query.clone())
+            sqlx::query(insert_event_query.clone())
                 .bind(aggregate_type)
                 .bind(event.aggregate_id.as_str())
                 .bind(sequence)
@@ -543,7 +560,8 @@ impl PostgresEventRepository {
                 .bind(&payload)
                 .bind(&metadata)
                 .execute(&mut **tx)
-                .await?;
+                .await
+                .map_err(&map_write_error)?;
         }
         Ok(current_sequence)
     }
