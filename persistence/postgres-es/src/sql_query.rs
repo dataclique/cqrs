@@ -46,10 +46,14 @@ SELECT aggregate_type, aggregate_id, sequence, event_type, event_version, payloa
         .into_sql_str();
         let insert_snapshot = AssertSqlSafe(format!(
             "
-INSERT INTO {} (aggregate_type, aggregate_id, last_sequence, {}, payload)
-VALUES ($1, $2, $3, $4, $5)",
+INSERT INTO {} AS stored (aggregate_type, aggregate_id, last_sequence, {counter}, payload)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE
+SET last_sequence = excluded.last_sequence, {counter} = excluded.{counter},
+    payload = excluded.payload
+WHERE stored.{counter} = 0 AND stored.last_sequence < excluded.last_sequence",
             snapshot_table.as_str(),
-            snapshot_counter.as_str()
+            counter = snapshot_counter.as_str()
         ))
         .into_sql_str();
         let update_snapshot = AssertSqlSafe(format!(

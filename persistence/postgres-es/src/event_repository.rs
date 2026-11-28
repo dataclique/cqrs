@@ -397,13 +397,14 @@ impl PostgresEventRepository {
     ///
     /// Zero rows indicate that the optimistic snapshot counter did not match.
     /// The caller must check the count before committing its transaction.
+    /// Database errors retain their SQLSTATE and constraint name.
     pub async fn persist_snapshot_in(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         aggregate_type: &str,
         snapshot: &SerializedSnapshot,
     ) -> Result<u64, PostgresAggregateError> {
-        let PostgresIndex(sequence) = PostgresIndex::try_from(snapshot.current_sequence)?;
+        let sequence = i64::try_from(snapshot.current_sequence)?;
         let PostgresIndex(version) = PostgresIndex::try_from(snapshot.current_snapshot)?;
         let result = if version == 1 {
             sqlx::query(self.query_factory.insert_snapshot())
@@ -413,7 +414,7 @@ impl PostgresEventRepository {
                 .bind(version)
                 .bind(&snapshot.aggregate)
                 .execute(&mut **transaction)
-                .await?
+                .await
         } else {
             sqlx::query(self.query_factory.update_snapshot())
                 .bind(aggregate_type)
@@ -427,8 +428,12 @@ impl PostgresEventRepository {
                 )
                 .bind(&snapshot.aggregate)
                 .execute(&mut **transaction)
-                .await?
-        };
+                .await
+        }
+        .map_err(|source| match source {
+            sqlx::Error::Database(_) => PostgresAggregateError::UnknownError(Box::new(source)),
+            _ => source.into(),
+        })?;
         Ok(result.rows_affected())
     }
 
@@ -443,17 +448,21 @@ impl PostgresEventRepository {
         let current_sequence = self
             .persist_events(self.query_factory.insert_event(), &mut tx, A::TYPE, events)
             .await?;
-        self.persist_snapshot_in(
-            &mut tx,
-            A::TYPE,
-            &SerializedSnapshot {
-                aggregate_id,
-                aggregate: aggregate_payload,
-                current_sequence,
-                current_snapshot,
-            },
-        )
-        .await?;
+        let rows = self
+            .persist_snapshot_in(
+                &mut tx,
+                A::TYPE,
+                &SerializedSnapshot {
+                    aggregate_id,
+                    aggregate: aggregate_payload,
+                    current_sequence,
+                    current_snapshot,
+                },
+            )
+            .await?;
+        if rows != 1 {
+            return Err(PostgresAggregateError::OptimisticLock);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -482,11 +491,11 @@ impl PostgresEventRepository {
                 },
             )
             .await?;
-        tx.commit().await?;
-        match rows {
-            1 => Ok(()),
-            _ => Err(PostgresAggregateError::OptimisticLock),
+        if rows != 1 {
+            return Err(PostgresAggregateError::OptimisticLock);
         }
+        tx.commit().await?;
+        Ok(())
     }
 
     fn deser_event(row: &PgRow) -> Result<SerializedEvent, PostgresAggregateError> {
@@ -511,10 +520,8 @@ impl PostgresEventRepository {
 
     fn deser_snapshot(row: &PgRow) -> Result<SerializedSnapshot, PostgresAggregateError> {
         let aggregate_id = row.try_get("aggregate_id")?;
-        let PostgresIndex(sequence) =
-            PostgresIndex::try_from(row.try_get::<i64, _>("last_sequence")?)?;
-        let PostgresIndex(version) =
-            PostgresIndex::try_from(row.try_get::<i64, _>("current_snapshot")?)?;
+        let sequence = row.try_get::<i64, _>("last_sequence")?;
+        let version = row.try_get::<i64, _>("current_snapshot")?;
         let aggregate: Value = row.try_get("payload")?;
         Ok(SerializedSnapshot {
             aggregate_id,
